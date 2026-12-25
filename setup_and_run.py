@@ -1,24 +1,27 @@
-"""Install working TRELLIS.2 deps on Colab L4/A100/G4 and generate /content/christmas_tree.glb."""
+"""Create clean Python 3.12 venv on Colab, install TRELLIS.2, and generate /content/christmas_tree.glb."""
 import os, re, sys, glob, shutil, zipfile, tempfile, subprocess
 
 os.environ["PYTHONUNBUFFERED"] = "1"
 IMG = "/content/christmas_tree.jpg"
 OUT_GLB = "/content/christmas_tree.glb"
 REPO = "/content/TRELLIS.2"
+VENV = "/content/venv312"
+VPY = f"{VENV}/bin/python"
+VPIP = f"{VENV}/bin/pip"
 
-SPACE_WHEELS_260520 = [
-    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl",
-    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl",
-    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
-    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/nvdiffrast-0.4.0-cp312-cp312-linux_x86_64.whl",
-    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/nvdiffrec_render-0.0.0-cp312-cp312-linux_x86_64.whl",
-]
 RTXPRO_WHEELS = [
     "https://github.com/LDYang694/Storages/releases/download/rtxpro6000/flex_gemm-1.0.0%2Btorch2.11.0.cu130-cp312-cp312-linux_x86_64.whl",
     "https://github.com/LDYang694/Storages/releases/download/rtxpro6000/cumesh-0.0.1%2Btorch2.11.0.cu130-cp312-cp312-linux_x86_64.whl",
     "https://github.com/LDYang694/Storages/releases/download/rtxpro6000/o_voxel-0.0.1%2Btorch2.11.0.cu130-cp312-cp312-linux_x86_64.whl",
     "https://github.com/LDYang694/Storages/releases/download/rtxpro6000/nvdiffrast-0.4.0%2Btorch2.11.0.cu130-cp312-cp312-linux_x86_64.whl",
     "https://github.com/LDYang694/Storages/releases/download/rtxpro6000/nvdiffrec_render-0.0.0%2Btorch2.11.0.cu130-cp312-cp312-linux_x86_64.whl",
+]
+SPACE_WHEELS_260520 = [
+    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl",
+    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl",
+    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
+    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/nvdiffrast-0.4.0-cp312-cp312-linux_x86_64.whl",
+    "https://github.com/JeffreyXiang/Storages/releases/download/Space_Wheels_260520/nvdiffrec_render-0.0.0-cp312-cp312-linux_x86_64.whl",
 ]
 FLASH_ATTN_211 = "https://github.com/adithyaxx/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.11cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
 
@@ -32,14 +35,12 @@ def sh(cmd, check=True, env=None):
 
 
 def cap_str():
-    out = subprocess.check_output(
+    return subprocess.check_output(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], text=True
     ).strip().splitlines()[0].strip()
-    return out
 
 
 def wheel_supports_sm(url, sm_num):
-    """Download one wheel and inspect embedded SASS/PTX arches via cuobjdump."""
     if not shutil.which("cuobjdump"):
         return False, "no cuobjdump"
     with tempfile.TemporaryDirectory() as td:
@@ -50,8 +51,7 @@ def wheel_supports_sm(url, sm_num):
         with zipfile.ZipFile(whl) as z:
             for name in z.namelist():
                 if name.endswith(".so"):
-                    p = z.extract(name, td)
-                    sos.append(p)
+                    sos.append(z.extract(name, td))
         if not sos:
             return False, "no .so"
         info = ""
@@ -59,7 +59,6 @@ def wheel_supports_sm(url, sm_num):
             for flag in ("--list-elf", "--list-ptx"):
                 p = subprocess.run(["cuobjdump", flag, so], capture_output=True, text=True)
                 info += p.stdout + "\n"
-        # Match exact sm_XX or compatible PTX compute_XX <= sm_num
         arches = sorted(set(
             tok for tok in info.replace(".", " ").split()
             if tok.startswith(("sm_", "compute_"))
@@ -72,7 +71,6 @@ def wheel_supports_sm(url, sm_num):
 
 
 def patch_cuda13_sources(root):
-    """Fix legacy cub::Sum() calls removed in CUDA 13 CCCL."""
     patched = 0
     for ext in ("*.cu", "*.cuh", "*.h", "*.hpp", "*.cpp"):
         for path in glob.glob(os.path.join(root, "**", ext), recursive=True):
@@ -112,14 +110,13 @@ for name in ("flash_attn", "xformers"):
     except Exception as e:
         print(f"attn {name} unavailable: {e}")
 assert backend, "No working attention backend (flash_attn or xformers)"
-# Verify compiled CUDA kernels execute on this GPU (catches wrong sm_XX)
 mesh = cumesh.CuMesh()
 v = torch.tensor([[0,0,0],[1,0,0],[0,1,0]], device="cuda", dtype=torch.float32)
 f = torch.tensor([[0,1,2]], device="cuda", dtype=torch.int32)
 mesh.init(v, f)
 print("CuMesh GPU init OK; backend =", backend)
 """
-    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    p = subprocess.run([VPY, "-c", code], capture_output=True, text=True)
     print(p.stdout, end="")
     if p.stderr:
         print(p.stderr, end="")
@@ -134,67 +131,55 @@ print("CuMesh GPU init OK; backend =", backend)
 def main():
     cap = cap_str()
     sm = cap.replace(".", "")
-    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    print(f"=== ENV: Python {sys.version.split()[0]} ({py_tag}), GPU compute_cap={cap} (sm_{sm}), HF_TOKEN={bool(os.environ.get('HF_TOKEN'))} ===", flush=True)
+    print(f"=== HOST: Python {sys.version.split()[0]}, GPU compute_cap={cap} (sm_{sm}), HF_TOKEN={bool(os.environ.get('HF_TOKEN'))} ===", flush=True)
     sh("nvcc --version || true", check=False)
-    sh("ls -d /usr/local/cuda* 2>/dev/null || true", check=False)
 
     if not os.path.exists(IMG):
         sh(f"curl -fsSL -o {IMG} https://raw.githubusercontent.com/GuavaPopper/pohon-3d-trellis/main/christmas_tree_ref_1798156333121.jpg")
     if not os.path.isdir(REPO):
         sh(f"git clone -q -b main --recursive https://github.com/microsoft/TRELLIS.2.git {REPO}")
 
-    # Pin transformers 4.57.3 (BiRefNet RMBG-2.0 breaks on transformers 5.x) + core deps
-    sh("pip install -q transformers==4.57.3 plyfile imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh zstandard kornia timm lpips pandas huggingface_hub")
-    sh("pip install -q git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8")
+    # Create clean isolated Python 3.12 venv via uv (avoids Colab py3.13 + broken kernels setuptools hook)
+    if not shutil.which("uv"):
+        sh("pip install -q uv")
+    if not os.path.exists(VPY):
+        sh(f"uv venv --python 3.12 --seed {VENV}")
+    sh(f"{VPY} --version")
 
-    # Fast path: prebuilt cp312 wheels if compatible with GPU sm_XX
+    uv_pip = f"uv pip install --python {VPY} -q"
+    # Core deps matching official TRELLIS.2 HF Space
+    sh(
+        f"{uv_pip} torch==2.11.0+cu130 torchvision==0.26.0+cu130 triton==3.6.0 "
+        f"--extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match"
+    )
+    sh(
+        f"{uv_pip} setuptools wheel ninja plyfile pillow==12.0.0 imageio==2.37.2 imageio-ffmpeg==0.6.0 "
+        f"tqdm==4.67.1 easydict==1.13 opencv-python-headless==4.12.0.88 trimesh==4.10.1 "
+        f"transformers==4.57.3 zstandard==0.25.0 kornia==0.8.2 timm==1.0.22 lpips pandas huggingface_hub "
+        f"'git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8'"
+    )
+    sh(f"{uv_pip} --no-deps {FLASH_ATTN_211}", check=False)
+
+    # Fast path: prebuilt cp312 wheels if all 3 binary extensions support this GPU sm_XX
     backend = None
-    if py_tag == "cp312":
-        chosen_wheels = None
-        for label, wheels in (("rtxpro6000 (torch2.11+cu130)", RTXPRO_WHEELS), ("Space_Wheels_260520", SPACE_WHEELS_260520)):
-            ok, arches = wheel_supports_sm(wheels[1], sm)  # check cumesh wheel
-            print(f"Wheel check {label}: ok={ok}, arches=[{arches}]", flush=True)
-            if ok:
-                chosen_wheels = (label, wheels)
-                break
-        if chosen_wheels:
-            label, wheels = chosen_wheels
-            print(f"=== Using prebuilt wheels: {label} ===", flush=True)
-            sh("pip install -q --force-reinstall torch==2.11.0 torchvision==0.26.0 triton==3.6.0 --index-url https://download.pytorch.org/whl/cu130")
-            sh(f"pip install -q --no-deps {FLASH_ATTN_211}", check=False)
+    for label, wheels in (("rtxpro6000 (torch2.11+cu130)", RTXPRO_WHEELS), ("Space_Wheels_260520", SPACE_WHEELS_260520)):
+        checks = [wheel_supports_sm(w, sm) for w in wheels[:3]]
+        print(f"Wheel check {label}:", [(ok, a) for ok, a in checks], flush=True)
+        if all(ok for ok, _ in checks):
+            print(f"=== Installing prebuilt wheels: {label} ===", flush=True)
             for w in wheels:
-                sh(f"pip install -q --no-deps --force-reinstall '{w}'")
+                sh(f"{uv_pip} --no-deps --reinstall '{w}'")
             backend = run_smoke_test()
-            if not backend:
-                # Try xformers pinned to torch 2.11.0 in case flash_attn wheel lacked sm_XX
-                sh("pip install -q torch==2.11.0 torchvision==0.26.0 xformers --index-url https://download.pytorch.org/whl/cu130", check=False)
-                backend = run_smoke_test()
+            if backend:
+                break
 
-    # Fallback: compile from source matching installed CUDA toolkit
+    # Fallback: compile cleanly from source inside isolated py3.12 venv
     if not backend:
-        print("=== Prebuilt wheels unusable; compiling extensions from source ===", flush=True)
-        nvcc_out = subprocess.run("nvcc --version", shell=True, capture_output=True, text=True).stdout
-        m = re.search(r"release\s+(\d+)\.(\d+)", nvcc_out)
-        maj, minor = (int(m.group(1)), int(m.group(2))) if m else (13, 0)
-        print(f"Detected nvcc CUDA {maj}.{minor}", flush=True)
-        if maj == 12 and minor >= 8:
-            torch_cmd = "pip install -q --force-reinstall torch==2.7.1 torchvision==0.22.1 xformers --index-url https://download.pytorch.org/whl/cu128"
-        elif maj == 12 and minor >= 6:
-            torch_cmd = "pip install -q --force-reinstall torch==2.6.0 torchvision==0.21.0 xformers --index-url https://download.pytorch.org/whl/cu126"
-        elif maj == 12:
-            torch_cmd = "pip install -q --force-reinstall torch==2.6.0 torchvision==0.21.0 xformers --index-url https://download.pytorch.org/whl/cu124"
-        else:
-            torch_cmd = "pip install -q --force-reinstall torch==2.11.0 torchvision==0.26.0 triton==3.6.0 --index-url https://download.pytorch.org/whl/cu130"
-        sh(torch_cmd)
-        if "cu130" in torch_cmd:
-            if py_tag == "cp312":
-                sh(f"pip install -q --no-deps {FLASH_ATTN_211}", check=False)
-            sh("pip install -q torch==2.11.0 torchvision==0.26.0 xformers --index-url https://download.pytorch.org/whl/cu130", check=False)
-
+        print("=== Prebuilt wheels lacked sm_" + sm + "; compiling cleanly in py3.12 venv ===", flush=True)
         env = os.environ.copy()
         env["TORCH_CUDA_ARCH_LIST"] = cap
         env["MAX_JOBS"] = "4"
+        env["PATH"] = f"{VENV}/bin:" + env.get("PATH", "")
 
         os.makedirs("/tmp/extensions", exist_ok=True)
         for name, url, branch in (
@@ -210,10 +195,10 @@ def main():
             else:
                 sh(f"git -C {dst} submodule update --init --recursive -q", check=False)
             patch_cuda13_sources(dst)
-            sh(f"pip install -v --no-build-isolation --no-deps {dst} 2>&1 | tail -n 60; exit ${{PIPESTATUS[0]}}", env=env)
+            sh(f"{VPIP} install -v --no-build-isolation --no-deps {dst} 2>&1 | tail -n 60; exit ${{PIPESTATUS[0]}}", env=env)
 
         patch_cuda13_sources(f"{REPO}/o-voxel")
-        sh(f"pip install -v --no-build-isolation --no-deps {REPO}/o-voxel 2>&1 | tail -n 60; exit ${{PIPESTATUS[0]}}", env=env)
+        sh(f"{VPIP} install -v --no-build-isolation --no-deps {REPO}/o-voxel 2>&1 | tail -n 60; exit ${{PIPESTATUS[0]}}", env=env)
         backend = run_smoke_test()
         if not backend:
             raise SystemExit("Smoke test failed after source build.")
@@ -268,7 +253,7 @@ print(f'DONE_GLB {OUT_GLB} {{mb:.2f}} MB', flush=True)
     gen_path = "/content/run_gen.py"
     with open(gen_path, "w") as f:
         f.write(gen_code)
-    sh(f"{sys.executable} {gen_path}")
+    sh(f"{VPY} {gen_path}")
 
 
 if __name__ == "__main__":
