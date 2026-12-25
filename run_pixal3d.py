@@ -203,8 +203,15 @@ def main():
     if not os.path.isdir(PIXAL_REPO):
         sh(f"git clone -q https://github.com/TencentARC/Pixal3D.git {PIXAL_REPO}")
 
-    # Smoke test natten + moge
-    sh(f"{VPY} -c 'import natten, moge.model.v2, utils3d; print(\"Pixal3D deps OK: natten\", natten.__version__)'")
+    # Smoke test natten (actual cutlass-fna kernel with NAF head dims 64/256 fp32) + moge + utils3d
+    sh(
+        f"{VPY} -c 'import torch, natten, moge.model.v2, utils3d; "
+        f"q = torch.randn(1, 16, 16, 4, 64, device=\"cuda\", dtype=torch.float32); "
+        f"v = torch.randn(1, 16, 16, 4, 256, device=\"cuda\", dtype=torch.float32); "
+        f"out = natten.na2d(q, q, v, kernel_size=(9, 9), dilation=(1, 1), stride=1, backend=\"cutlass-fna\"); "
+        f"assert out.shape == v.shape; "
+        f"print(\"Pixal3D deps OK: natten\", natten.__version__)'"
+    )
 
     low_vram = mem_mib < 32000
     print(f"\n=== RUNNING TencentARC/Pixal3D (ATTN_BACKEND={backend}, low_vram={low_vram}, res=1024) ===", flush=True)
@@ -221,19 +228,21 @@ if os.environ.get('HF_TOKEN'):
     from huggingface_hub import login
     login(token=os.environ['HF_TOKEN'], add_to_git_credential=False)
 
-# Fall back to open-source MIT ZhengPeng7/BiRefNet if gated briaai/RMBG-2.0 returns 403
-import pixal3d.pipelines.rembg.BiRefNet as _br
-_orig_init = _br.BiRefNet.__init__
+# Fall back to open-source MIT ZhengPeng7/BiRefNet if gated briaai/RMBG-2.0 returns 401/403
+# Note: rembg/__init__.py does `from .BiRefNet import *`, shadowing the submodule name with the class
+from pixal3d.pipelines.rembg import BiRefNet as _BiRefNetCls
+_orig_init = _BiRefNetCls.__init__
 def _safe_birefnet_init(self, model_name='ZhengPeng7/BiRefNet'):
     try:
         _orig_init(self, model_name)
-    except OSError as e:
-        if '403' in str(e) or 'gated' in str(e).lower():
-            print(f'[rembg] {{model_name}} gated -> using open MIT ZhengPeng7/BiRefNet', flush=True)
+    except Exception as e:
+        msg = str(e).lower()
+        if any(tok in msg for tok in ('401', '403', 'gated', 'unauthorized', 'restricted', 'access to model')):
+            print(f'[rembg] {{model_name}} gated/unauthorized -> using open MIT ZhengPeng7/BiRefNet', flush=True)
             _orig_init(self, 'ZhengPeng7/BiRefNet')
         else:
             raise
-_br.BiRefNet.__init__ = _safe_birefnet_init
+_BiRefNetCls.__init__ = _safe_birefnet_init
 
 import o_voxel
 from PIL import Image
@@ -245,7 +254,8 @@ image_pre = pipeline.preprocess_image(img)
 tmp_path = '/content/_tmp_pixal_pre.png'
 image_pre.save(tmp_path)
 
-moge_model = p3d.load_moge_model(device='cuda')
+# Upstream inference.py defaults to Ruicheng/moge-2-vitl whose model.pt was removed on migration
+moge_model = p3d.load_moge_model(device='cuda', model_name='microsoft/moge-2-vitl')
 camera_params = p3d.get_camera_params_wild_moge(tmp_path, moge_model, device='cuda', mesh_scale=1.0, extend_pixel=0, image_resolution=512)
 print('Camera params:', camera_params, flush=True)
 moge_model.cpu(); del moge_model; torch.cuda.empty_cache()
@@ -262,9 +272,14 @@ mesh_list, (shape_slat, tex_slat, res) = pipeline.run(
     max_num_tokens=49152,
 )
 mesh = mesh_list[0]
+pbr_attr_layout = pipeline.pbr_attr_layout
+del shape_slat, tex_slat, mesh_list
+pipeline.cpu(); del pipeline
+torch.cuda.empty_cache()
+
 glb = o_voxel.postprocess.to_glb(
     vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
-    coords=mesh.coords, attr_layout=pipeline.pbr_attr_layout,
+    coords=mesh.coords, attr_layout=pbr_attr_layout,
     grid_size=res, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
     decimation_target=300000, texture_size=2048,
     remesh=True, remesh_band=1, remesh_project=0, use_tqdm=True,
