@@ -1,11 +1,11 @@
-"""Setup & batch-run TencentARC/Pixal3D on Colab for Batch 2 (8 new 3D assets) -> /content/pixal3d_batch2.zip."""
+"""Setup & batch-run TencentARC/Pixal3D on Colab for ALL 12 scene assets -> /content/pixal3d_all12.zip."""
 import os, sys, glob, shlex, shutil, zipfile, tempfile, subprocess
 
 os.environ["PYTHONUNBUFFERED"] = "1"
 REPO_REF = os.environ.get("REPO_REF", "main").strip() or "main"
 REPO_URL = f"https://raw.githubusercontent.com/GuavaPopper/pohon-3d-trellis/{REPO_REF}"
-OUT_DIR = "/content/pixal3d_batch2"
-OUT_ZIP = "/content/pixal3d_batch2.zip"
+OUT_DIR = "/content/pixal3d_all12"
+OUT_ZIP = "/content/pixal3d_all12.zip"
 TRELLIS_REPO = "/content/TRELLIS.2"
 PIXAL_REPO = "/content/Pixal3D"
 VENV = "/content/venv312"
@@ -14,14 +14,18 @@ VPIP = f"{VENV}/bin/pip"
 
 # (asset_name, ref_filename, decimation_target, texture_size)
 ASSETS = [
-    ("snowmobile",      "snowmobile_ref.jpg",      120000, 2048),
-    ("rider_human",     "rider_human_ref.jpg",     100000, 2048),
-    ("reindeer",        "reindeer_ref.jpg",         80000, 1024),
-    ("santa_sleigh",    "santa_sleigh_ref.jpg",    120000, 2048),
-    ("snowman",         "snowman_ref.jpg",          50000, 1024),
-    ("lamp_post",       "lamp_post_ref.jpg",        35000, 1024),
-    ("campfire",        "campfire_ref.jpg",         45000, 1024),
-    ("hot_cocoa_stall", "hot_cocoa_stall_ref.jpg", 120000, 2048),
+    ("cabin",           "cabin_ref.jpg",           120000, 2048),
+    ("snow_pine",       "snow_pine_ref.jpg",        35000, 1024),
+    ("moon",            "moon_ref.jpg",             25000, 1024),
+    ("ornament",        "ornament_ref.jpg",         15000, 1024),
+    ("snowmobile",      "snowmobile_ref.jpg",      100000, 2048),
+    ("rider_human",     "rider_human_ref.jpg",      90000, 2048),
+    ("reindeer",        "reindeer_ref.jpg",         70000, 1024),
+    ("santa_sleigh",    "santa_sleigh_ref.jpg",    100000, 2048),
+    ("snowman",         "snowman_ref.jpg",          45000, 1024),
+    ("lamp_post",       "lamp_post_ref.jpg",        30000, 1024),
+    ("campfire",        "campfire_ref.jpg",         40000, 1024),
+    ("hot_cocoa_stall", "hot_cocoa_stall_ref.jpg", 100000, 2048),
 ]
 
 REF_GEN_MODEL = "playgroundai/playground-v2.5-1024px-aesthetic"
@@ -290,6 +294,35 @@ if need_gen:
     moge_model = p3d.load_moge_model(device='cpu', model_name='microsoft/moge-2-vitl')
 
 
+_OOM_TYPES = tuple(
+    t for t in (
+        getattr(getattr(torch, 'cuda', None), 'OutOfMemoryError', None),
+        getattr(torch, 'OutOfMemoryError', None),
+    )
+    if isinstance(t, type)
+)
+
+
+def is_oom_error(exc):
+    return (bool(_OOM_TYPES) and isinstance(exc, _OOM_TYPES)) or ('out of memory' in str(exc).lower())
+
+
+def clear_cuda():
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, 'ipc_collect'):
+            torch.cuda.ipc_collect()
+
+
+def log_vram(tag):
+    if torch.cuda.is_available() and hasattr(torch.cuda, 'mem_get_info'):
+        free_b, total_b = torch.cuda.mem_get_info()
+        print(f'[VRAM {{tag}}] free={{free_b / 1e9:.2f}} GB / total={{total_b / 1e9:.2f}} GB', flush=True)
+
+
 def offload_all():
     if moge_model is not None:
         moge_model.cpu()
@@ -306,9 +339,43 @@ def offload_all():
                     _m.naf_model.cpu()
         # Restore device without clobbering pipeline._device (needed for next asset!)
         pipeline._device = torch.device('cuda')
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    clear_cuda()
+
+
+def to_glb_oom_proof(name, mesh, pbr_attr_layout, res, decim, tex_size):
+    raw_attempts = [
+        ('remesh=True',       True,  decim,             tex_size),
+        ('remesh=False',      False, decim,             tex_size),
+        ('remesh=False/lite', False, min(decim, 50000), 1024),
+    ]
+    attempts = []
+    seen = set()
+    for label, use_remesh, att_decim, att_tex in raw_attempts:
+        key = (use_remesh, att_decim, att_tex)
+        if key not in seen:
+            seen.add(key)
+            attempts.append((label, use_remesh, att_decim, att_tex))
+
+    for att_i, (label, use_remesh, att_decim, att_tex) in enumerate(attempts, 1):
+        oom_msg = None
+        try:
+            print(f'[{{name}}] to_glb attempt {{att_i}}/{{len(attempts)}} ({{label}}, decim={{att_decim}}, tex={{att_tex}})...', flush=True)
+            return o_voxel.postprocess.to_glb(
+                vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
+                coords=mesh.coords, attr_layout=pbr_attr_layout,
+                grid_size=res, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                decimation_target=att_decim, texture_size=att_tex,
+                remesh=use_remesh, remesh_band=1, remesh_project=0, use_tqdm=True,
+            )
+        except Exception as e:
+            if not is_oom_error(e) or att_i == len(attempts):
+                raise
+            oom_msg = f'{{type(e).__name__}}: {{e}}'
+            traceback.clear_frames(e.__traceback__)
+        # Outside except: exception & frame locals released -> reclaim GPU VRAM before retry
+        print(f'[{{name}}] to_glb OOM on {{label}} ({{oom_msg}}); retrying with lower VRAM settings...', flush=True)
+        clear_cuda()
+        log_vram(f'{{name}} pre-retry {{att_i + 1}}')
 
 
 def generate_one(name, ref_file, decim, tex_size, out_glb):
@@ -338,6 +405,7 @@ def generate_one(name, ref_file, decim, tex_size, out_glb):
                 getattr(pipeline, attr).cuda()
 
         torch.manual_seed(42)
+        max_tokens = 32768 if LOW_VRAM else 49152
         mesh_list, (shape_slat, tex_slat, res) = pipeline.run(
             image_pre,
             camera_params=camera_params,
@@ -345,7 +413,7 @@ def generate_one(name, ref_file, decim, tex_size, out_glb):
             preprocess_image=False,
             return_latent=True,
             pipeline_type='1024_cascade',
-            max_num_tokens=49152,
+            max_num_tokens=max_tokens,
         )
         mesh = mesh_list[0]
         pbr_attr_layout = pipeline.pbr_attr_layout
@@ -353,14 +421,9 @@ def generate_one(name, ref_file, decim, tex_size, out_glb):
 
         # Free full VRAM before o_voxel remesh + UV texture bake
         offload_all()
+        log_vram(f'{{name}} pre-to_glb')
 
-        glb = o_voxel.postprocess.to_glb(
-            vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
-            coords=mesh.coords, attr_layout=pbr_attr_layout,
-            grid_size=res, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-            decimation_target=decim, texture_size=tex_size,
-            remesh=True, remesh_band=1, remesh_project=0, use_tqdm=True,
-        )
+        glb = to_glb_oom_proof(name, mesh, pbr_attr_layout, res, decim, tex_size)
         glb.apply_transform(rot)
         glb.export(tmp_glb, extension_webp=True)
         os.replace(tmp_glb, out_glb)
@@ -411,8 +474,8 @@ if failed:
     print(f'FAILED_ASSETS: {{[n for n, _ in failed]}}', flush=True)
     for n, err in failed:
         print(f'  - {{n}}: {{err}}', flush=True)
-print(f'BATCH2_TOTAL_TIME {{total_elapsed:.1f}}s (ok={{len(produced)}}, failed={{len(failed)}})', flush=True)
-print(f'DONE_BATCH2_ZIP {{OUT_ZIP}} {{zip_mb:.2f}} MB ({{len(produced)}} assets)', flush=True)
+print(f'ALL12_TOTAL_TIME {{total_elapsed:.1f}}s (ok={{len(produced)}}, failed={{len(failed)}})', flush=True)
+print(f'DONE_ALL12_ZIP {{OUT_ZIP}} {{zip_mb:.2f}} MB ({{len(produced)}} assets)', flush=True)
 if failed:
     sys.exit(1)
 """
@@ -545,9 +608,9 @@ def main():
             print(f"[WARN] Fallback reference image generation exited with rc={rc}; continuing into Pixal3D batch.", flush=True)
 
     low_vram = mem_mib < 32000
-    print(f"\n=== BATCH2 GENERATING {len(selected_assets)} PIXAL3D ASSETS (backend={backend}, low_vram={low_vram}) ===", flush=True)
+    print(f"\n=== ALL-12 GENERATING {len(selected_assets)} PIXAL3D ASSETS (backend={backend}, low_vram={low_vram}) ===", flush=True)
     gen_code = build_gen_code(selected_assets, backend, low_vram)
-    gen_path = "/content/run_pixal3d_batch2_gen.py"
+    gen_path = "/content/run_pixal3d_all12_gen.py"
     with open(gen_path, "w") as f:
         f.write(gen_code)
     sh(f"{VPY} {gen_path}")
